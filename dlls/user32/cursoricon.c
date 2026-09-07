@@ -346,6 +346,10 @@ static BITMAPINFO *load_png(const char *png_data, DWORD *size)
     if (color_type == PNG_COLOR_TYPE_PALETTE || bit_depth < 8)
         png_set_expand(png_ptr);
 
+    /* icon bitmaps use at most 8 bits per channel */
+    if (bit_depth == 16)
+        png_set_strip_16(png_ptr);
+
     /* update color type information */
     png_read_update_info(png_ptr, info_ptr);
 

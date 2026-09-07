@@ -2876,27 +2876,43 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 
 static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io, void *buffer, ULONG length,
                                              FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
-                                             BOOLEAN restart_scan )
+                                             const UNICODE_STRING *mask, BOOLEAN restart_scan)
 {
     FILE_DIRECTORY_INFORMATION *info = (FILE_DIRECTORY_INFORMATION *)buffer;
     struct directory_file_entry *entries;
-    unsigned int total_len;
+    unsigned int total_len, name_offset;
     NTSTATUS status;
+    BOOLEAN req_restart_scan = restart_scan;
 
+    name_offset = dir_info_size( info_class, 0 );
     if (!(entries = malloc( length ))) return STATUS_NO_MEMORY;
 
-    SERVER_START_REQ( query_directory_file )
+    for (;;)
     {
-        req->handle = wine_server_obj_handle( handle );;
-        req->restart_scan = restart_scan;
-        wine_server_set_reply( req, entries, length );
-        status = wine_server_call( req );
-        total_len = reply->total_len;
-        if (status == STATUS_OBJECT_TYPE_MISMATCH) status = STATUS_BAD_DEVICE_TYPE;
-    }
-    SERVER_END_REQ;
+        SERVER_START_REQ( query_directory_file )
+        {
+            req->handle = wine_server_obj_handle( handle );;
+            req->restart_scan = req_restart_scan;
+            wine_server_set_reply( req, entries, length );
+            status = wine_server_call( req );
+            total_len = reply->total_len;
+            if (status == STATUS_OBJECT_TYPE_MISMATCH) status = STATUS_BAD_DEVICE_TYPE;
+        }
+        SERVER_END_REQ;
 
-    if (!status && offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len > length)
+        /* Only rewind once, even if several names have to be skipped. */
+        req_restart_scan = FALSE;
+        if (status) break;
+        if (!mask || !mask->Length ||
+            match_filename( (WCHAR *)(entries + 1), entries->name_len / sizeof(WCHAR), mask ))
+            break;
+    }
+
+    /* FindFirstFileExW starts a new scan and expects FILE_NOT_FOUND for no match. */
+    if (status == STATUS_NO_MORE_FILES && restart_scan && mask && mask->Length)
+        status = STATUS_NO_SUCH_FILE;
+
+    if (!status && name_offset + total_len > length)
         status = STATUS_INFO_LENGTH_MISMATCH;
 
     io->Status = status;
@@ -2905,7 +2921,8 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
     {
         static int once;
 
-        if (info_class != FileDirectoryInformation)
+        if (info_class != FileDirectoryInformation && info_class != FileFullDirectoryInformation &&
+            info_class != FileBothDirectoryInformation)
         {
             FIXME( "Unsupprted info_class %d.\n", info_class );
             free( entries );
@@ -2913,12 +2930,12 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
         }
         if (!single_entry) FIXME( "Multiple entries not supported.\n" );
 
-        memset( info, 0, sizeof(*info) );
+        memset( info, 0, name_offset );
         if (!once++) FIXME( "Not filling attributes." );
         info->FileNameLength = entries->name_len;
-        memcpy( info->FileName, entries + 1, entries->name_len );
-        io->Information = offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len;
-        TRACE( "-> %s.\n", debugstr_wn(info->FileName, info->FileNameLength / 2) );
+        memcpy( (char *)buffer + name_offset, entries + 1, entries->name_len );
+        io->Information = name_offset + total_len;
+        TRACE( "-> %s.\n", debugstr_wn((WCHAR *)((char *)buffer + name_offset), info->FileNameLength / 2) );
     }
     else TRACE( "-> status %#x.\n", (int)status );
 
@@ -2978,7 +2995,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     if ((status = server_get_unix_fd( handle, FILE_LIST_DIRECTORY, &fd, &needs_close, &type, NULL )))
     {
         if (status == STATUS_BAD_DEVICE_TYPE)
-            return server_query_directory_file( handle, io, buffer, length, info_class, single_entry, restart_scan);
+            return server_query_directory_file( handle, io, buffer, length, info_class, single_entry, mask, restart_scan);
         return status;
     }
 
