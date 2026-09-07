@@ -2880,9 +2880,10 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
 {
     FILE_DIRECTORY_INFORMATION *info = (FILE_DIRECTORY_INFORMATION *)buffer;
     struct directory_file_entry *entries;
-    unsigned int total_len;
+    unsigned int total_len, name_offset;
     NTSTATUS status;
 
+    name_offset = dir_info_size( info_class, 0 );
     if (!(entries = malloc( length ))) return STATUS_NO_MEMORY;
 
     SERVER_START_REQ( query_directory_file )
@@ -2896,7 +2897,7 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
     }
     SERVER_END_REQ;
 
-    if (!status && offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len > length)
+    if (!status && name_offset + total_len > length)
         status = STATUS_INFO_LENGTH_MISMATCH;
 
     io->Status = status;
@@ -2905,7 +2906,7 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
     {
         static int once;
 
-        if (info_class != FileDirectoryInformation)
+        if (info_class != FileDirectoryInformation && info_class != FileFullDirectoryInformation)
         {
             FIXME( "Unsupprted info_class %d.\n", info_class );
             free( entries );
@@ -2913,12 +2914,12 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
         }
         if (!single_entry) FIXME( "Multiple entries not supported.\n" );
 
-        memset( info, 0, sizeof(*info) );
+        memset( info, 0, name_offset );
         if (!once++) FIXME( "Not filling attributes." );
         info->FileNameLength = entries->name_len;
-        memcpy( info->FileName, entries + 1, entries->name_len );
-        io->Information = offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len;
-        TRACE( "-> %s.\n", debugstr_wn(info->FileName, info->FileNameLength / 2) );
+        memcpy( (char *)buffer + name_offset, entries + 1, entries->name_len );
+        io->Information = name_offset + total_len;
+        TRACE( "-> %s.\n", debugstr_wn((WCHAR *)((char *)buffer + name_offset), info->FileNameLength / 2) );
     }
     else TRACE( "-> status %#x.\n", (int)status );
 
