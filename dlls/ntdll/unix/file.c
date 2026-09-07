@@ -2876,26 +2876,41 @@ static unsigned int get_cached_dir_data( HANDLE handle, struct dir_data **data_r
 
 static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io, void *buffer, ULONG length,
                                              FILE_INFORMATION_CLASS info_class, BOOLEAN single_entry,
-                                             BOOLEAN restart_scan )
+                                             const UNICODE_STRING *mask, BOOLEAN restart_scan)
 {
     FILE_DIRECTORY_INFORMATION *info = (FILE_DIRECTORY_INFORMATION *)buffer;
     struct directory_file_entry *entries;
     unsigned int total_len, name_offset;
     NTSTATUS status;
+    BOOLEAN req_restart_scan = restart_scan;
 
     name_offset = dir_info_size( info_class, 0 );
     if (!(entries = malloc( length ))) return STATUS_NO_MEMORY;
 
-    SERVER_START_REQ( query_directory_file )
+    for (;;)
     {
-        req->handle = wine_server_obj_handle( handle );;
-        req->restart_scan = restart_scan;
-        wine_server_set_reply( req, entries, length );
-        status = wine_server_call( req );
-        total_len = reply->total_len;
-        if (status == STATUS_OBJECT_TYPE_MISMATCH) status = STATUS_BAD_DEVICE_TYPE;
+        SERVER_START_REQ( query_directory_file )
+        {
+            req->handle = wine_server_obj_handle( handle );;
+            req->restart_scan = req_restart_scan;
+            wine_server_set_reply( req, entries, length );
+            status = wine_server_call( req );
+            total_len = reply->total_len;
+            if (status == STATUS_OBJECT_TYPE_MISMATCH) status = STATUS_BAD_DEVICE_TYPE;
+        }
+        SERVER_END_REQ;
+
+        /* Only rewind once, even if several names have to be skipped. */
+        req_restart_scan = FALSE;
+        if (status) break;
+        if (!mask || !mask->Length ||
+            match_filename( (WCHAR *)(entries + 1), entries->name_len / sizeof(WCHAR), mask ))
+            break;
     }
-    SERVER_END_REQ;
+
+    /* FindFirstFileExW starts a new scan and expects FILE_NOT_FOUND for no match. */
+    if (status == STATUS_NO_MORE_FILES && restart_scan && mask && mask->Length)
+        status = STATUS_NO_SUCH_FILE;
 
     if (!status && name_offset + total_len > length)
         status = STATUS_INFO_LENGTH_MISMATCH;
@@ -2906,7 +2921,8 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
     {
         static int once;
 
-        if (info_class != FileDirectoryInformation && info_class != FileFullDirectoryInformation)
+        if (info_class != FileDirectoryInformation && info_class != FileFullDirectoryInformation &&
+            info_class != FileBothDirectoryInformation)
         {
             FIXME( "Unsupprted info_class %d.\n", info_class );
             free( entries );
@@ -2979,7 +2995,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
     if ((status = server_get_unix_fd( handle, FILE_LIST_DIRECTORY, &fd, &needs_close, &type, NULL )))
     {
         if (status == STATUS_BAD_DEVICE_TYPE)
-            return server_query_directory_file( handle, io, buffer, length, info_class, single_entry, restart_scan);
+            return server_query_directory_file( handle, io, buffer, length, info_class, single_entry, mask, restart_scan);
         return status;
     }
 
