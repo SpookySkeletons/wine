@@ -584,24 +584,75 @@ static NTSTATUS loader_exec( char **argv, WORD machine )
     return STATUS_INVALID_IMAGE_FORMAT;
 }
 
+/* argv[1] is the loader; argv[0] is set to its preloader if there is one */
+static int preloader_spawn( pid_t *pid, char **argv, WORD machine, const posix_spawn_file_actions_t *actions,
+                            const posix_spawnattr_t *attr, char **envp )
+{
+#ifdef HAVE_WINE_PRELOADER
+    int ret;
+
+#if !defined(__arm__) && !defined(__aarch64__)
+    if (machine == IMAGE_FILE_MACHINE_AMD64)
+        asprintf( &argv[0], "%s64-preloader", argv[1] );
+    else
+#endif
+        asprintf( &argv[0], "%s-preloader", argv[1] );
+
+    ret = posix_spawn( pid, argv[0], actions, attr, argv, envp );
+    free( argv[0] );
+    if (!ret) return 0;
+#endif
+    return posix_spawn( pid, argv[1], actions, attr, argv + 1, envp );
+}
+
+/* copy the environment with the given variables replaced; like putenv(), a name without '=' removes it */
+static char **build_loader_env( char **vars, unsigned int count )
+{
+    unsigned int i, pos = 0, env_count = 0;
+    char **env, **ret;
+
+    while (environ[env_count]) env_count++;
+    if (!(ret = malloc( (env_count + count + 1) * sizeof(*ret) ))) return NULL;
+
+    for (env = environ; *env; env++)
+    {
+        for (i = 0; i < count; i++)
+        {
+            size_t len = strcspn( vars[i], "=" );
+            if (!strncmp( *env, vars[i], len ) && (*env)[len] == '=') break;
+        }
+        if (i == count) ret[pos++] = *env;
+    }
+    for (i = 0; i < count; i++) if (strchr( vars[i], '=' )) ret[pos++] = vars[i];
+    ret[pos] = NULL;
+    return ret;
+}
+
 
 /***********************************************************************
- *           exec_wineloader
+ *           spawn_wineloader
  *
  * argv[0] and argv[1] must be reserved for the preloader and loader respectively.
  */
-NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info *pe_info )
+NTSTATUS spawn_wineloader( pid_t *pid, char **argv, int socketfd, const struct pe_image_info *pe_info,
+                           const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attr,
+                           char *winedebug )
 {
+    static char noexec[] = "WINELOADERNOEXEC=1";
+    static char unset_wine_ld_preload[] = "WINE_LD_PRELOAD";
     WORD machine = pe_info->machine;
     ULONGLONG res_start = pe_info->base;
     ULONGLONG res_end = pe_info->base + pe_info->map_size;
-    const char *ld_preload = getenv( "LD_PRELOAD" );
+    const char *ld_preload = getenv( "LD_PRELOAD" ), *saved_name = "WINE_LD_PRELOAD";
     char preloader_reserve[64], socket_env[64];
+    char *vars[7], *new_ld_preload = NULL, *saved_ld_preload = NULL, **envp;
+    unsigned int count = 0;
+    NTSTATUS status = STATUS_NO_MEMORY;
 
     if (pe_info->wine_fakedll) res_start = res_end = 0;
     if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady) machine = native_machine;
 
-    unsetenv( "WINE_LD_PRELOAD" );
+    vars[count++] = unset_wine_ld_preload;
 
     /* HACK: Unset LD_PRELOAD before executing explorer.exe to disable buggy gameoverlayrenderer.so */
     if (ld_preload && argv[2] && !strcmp( argv[2], "C:\\windows\\system32\\explorer.exe" ) &&
@@ -612,7 +663,6 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
         int len = strlen( ld_preload );
         char *next, *tmp, *env = malloc( sizeof("LD_PRELOAD=") + len );
 
-        setenv( "EXPLORER_LD_PRELOAD", ld_preload, 1 );
         if (!env) return STATUS_NO_MEMORY;
         strcpy( env, "LD_PRELOAD=" );
         strcat( env, ld_preload );
@@ -631,22 +681,47 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info 
         }
         while (*next);
 
-        putenv( env );
-        ld_preload = NULL;
+        vars[count++] = new_ld_preload = env;
+        saved_name = "EXPLORER_LD_PRELOAD";
     }
 
-    if (ld_preload) setenv( "WINE_LD_PRELOAD", ld_preload, 1 );
-
-    signal( SIGPIPE, SIG_DFL );
+    if (ld_preload)
+    {
+        if (asprintf( &saved_ld_preload, "%s=%s", saved_name, ld_preload ) == -1) saved_ld_preload = NULL;
+        else vars[count++] = saved_ld_preload;
+    }
 
     snprintf( socket_env, sizeof(socket_env), "WINESERVERSOCKET=%u", socketfd );
     snprintf( preloader_reserve, sizeof(preloader_reserve), "WINEPRELOADRESERVE=%x%08x-%x%08x",
              (UINT)(res_start >> 32), (UINT)res_start, (UINT)(res_end >> 32), (UINT)res_end );
 
-    putenv( preloader_reserve );
-    putenv( socket_env );
+    vars[count++] = preloader_reserve;
+    vars[count++] = socket_env;
+    vars[count++] = noexec;
+    if (winedebug) vars[count++] = winedebug;
 
-    return loader_exec( argv, machine );
+    if ((envp = build_loader_env( vars, count )))
+    {
+        int ret = -1;
+
+        if ((argv[1] = get_alternate_wineloader( machine )))
+        {
+            ret = preloader_spawn( pid, argv, machine, actions, attr, envp );
+            free( argv[1] );
+        }
+        if (ret)
+        {
+            argv[1] = (char *)wineloader;
+            ret = preloader_spawn( pid, argv, machine, actions, attr, envp );
+        }
+        if (!ret) status = STATUS_SUCCESS;
+        else if (ret == ENOMEM || ret == EAGAIN) status = STATUS_NO_MEMORY;
+        else status = STATUS_INVALID_IMAGE_FORMAT;
+        free( envp );
+    }
+    free( new_ld_preload );
+    free( saved_ld_preload );
+    return status;
 }
 
 

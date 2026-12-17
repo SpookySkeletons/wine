@@ -38,6 +38,7 @@ extern void init_startup_info( RTL_USER_PROCESS_PARAMETERS *params );
 extern void init_locale( HMODULE module );
 extern void init_console(void);
 extern BOOL is_console_handle( HANDLE );
+extern void *read_file_version_info( const WCHAR *filename );
 
 extern const WCHAR windows_dir[];
 extern const WCHAR system_dir[];

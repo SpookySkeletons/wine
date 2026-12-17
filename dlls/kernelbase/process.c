@@ -513,17 +513,8 @@ static char *get_product_name( const WCHAR *app_name )
     if (!GetLongPathNameW( app_name, full_path, MAX_PATH )) lstrcpynW( full_path, app_name, MAX_PATH );
     if (!GetFullPathNameW( full_path, MAX_PATH, full_path, NULL )) lstrcpynW( full_path, app_name, MAX_PATH );
 
-    size = GetFileVersionInfoSizeExW(0, full_path, NULL);
-    if (!size)
+    if (!(block = read_file_version_info( full_path )))
         return NULL;
-
-    block = HeapAlloc( GetProcessHeap(), 0, size );
-
-    if (!GetFileVersionInfoExW(0, full_path, 0, size, block))
-    {
-        HeapFree( GetProcessHeap(), 0, block );
-        return NULL;
-    }
 
     if (!VerQueryValueA(block, "\\VarFileInfo\\Translation", (void **) &translation, &size) || size != 4)
     {
